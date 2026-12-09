@@ -52,13 +52,12 @@
 
 #define PIR_WARMUP_MS   30000
 #define PIR_FILTER_SAMPLES 5       // Use an odd number for majority voting
-#define PIR_FILTER_INTERVAL_MS 40 // Time between GPIO samples
-#define PIR_ALERT_CONFIRMATION_MS 1000
+#define PIR_FILTER_INTERVAL_MS 40  // Time between GPIO samples
+// Detect continuous movement for 10s only then will trigger alarm.
+#define PIR_MOTION_CONFIRMATION_MS 10000
 #define DHT11_SAMPLE_PERIOD_MS 5000
 #define RMAKER_ENV_REPORT_PERIOD_MS 60000
 #define WIFI_RESET_BUTTON_DEBOUNCE_MS 50
-
-// Active-low 3-pin buzzer module: LOW = ON, HIGH = OFF
 
 static const char *TAG = "SMART_HOME";
 
@@ -79,6 +78,7 @@ typedef enum {
 
 typedef struct {
     bool motion_detected;
+    bool alarm_active;
     bool environment_valid;
     int16_t temperature_tenths;
     int16_t humidity_tenths;
@@ -520,7 +520,7 @@ static void display_status(
     oled_draw_text(
         0,
         2,
-        state->motion_detected ? "LED: ON" : "LED: OFF"
+        state->alarm_active ? "ALARM: ON" : "ALARM: OFF"
     );
     oled_draw_text(0, 4, temperature_text);
     oled_draw_text(0, 6, humidity_text);
@@ -734,6 +734,19 @@ static void update_display_motion(bool motion_detected)
     xTaskNotifyGive(oled_task_handle);
 }
 
+static void update_display_alarm(bool alarm_active)
+{
+    if (xSemaphoreTake(display_state_mutex, portMAX_DELAY) != pdTRUE)
+    {
+        ESP_LOGE(TAG, "Could not lock display state for alarm update");
+        return;
+    }
+
+    current_display_state.alarm_active = alarm_active;
+    xSemaphoreGive(display_state_mutex);
+    xTaskNotifyGive(oled_task_handle);
+}
+
 static void update_display_environment(int16_t temperature_tenths,
                                        int16_t humidity_tenths)
 {
@@ -852,9 +865,9 @@ static void sensor_monitor_task(void *pvParameters)
     // Initial sensor reading using majority-vote filtering
     bool current_motion = pir_read_filtered();
     TickType_t motion_start_tick = current_motion ? xTaskGetTickCount() : 0;
-    bool motion_alert_sent = false;
+    bool motion_actions_triggered = false;
 
-    event.motion_detected = current_motion;
+    event.motion_detected = false;
 
     xQueueOverwrite(
         led_queue,
@@ -863,10 +876,8 @@ static void sensor_monitor_task(void *pvParameters)
 
     update_display_motion(current_motion);
 
-    xQueueOverwrite(
-        buzzer_queue,
-        &event
-    );
+    xQueueOverwrite(buzzer_queue, &event);
+    update_display_alarm(false);
 
     report_motion_state(current_motion);
     previous_motion = current_motion;
@@ -881,11 +892,11 @@ static void sensor_monitor_task(void *pvParameters)
     while (1)
     {
         TickType_t wait_ticks = portMAX_DELAY;
-        if (previous_motion && !motion_alert_sent)
+        if (previous_motion && !motion_actions_triggered)
         {
             TickType_t elapsed_ticks = xTaskGetTickCount() - motion_start_tick;
             TickType_t confirmation_ticks =
-                pdMS_TO_TICKS(PIR_ALERT_CONFIRMATION_MS);
+                pdMS_TO_TICKS(PIR_MOTION_CONFIRMATION_MS);
             wait_ticks = elapsed_ticks >= confirmation_ticks
                 ? 0
                 : confirmation_ticks - elapsed_ticks;
@@ -893,40 +904,29 @@ static void sensor_monitor_task(void *pvParameters)
 
         BaseType_t event_received = xSemaphoreTake(pir_semaphore, wait_ticks);
         if (event_received == pdTRUE ||
-            (previous_motion && !motion_alert_sent))
+            (previous_motion && !motion_actions_triggered))
         {
             current_motion = pir_read_filtered();
 
             if (current_motion != previous_motion)
             {
-                event.motion_detected =
-                    current_motion;
-
-                // Send event to LED task
-                xQueueOverwrite(
-                    led_queue,
-                    &event
-                );
-
                 update_display_motion(current_motion);
-
-                // Send the same motion event to the buzzer task
-                xQueueOverwrite(
-                    buzzer_queue,
-                    &event
-                );
-
                 report_motion_state(current_motion);
 
                 if (current_motion)
                 {
                     motion_start_tick = xTaskGetTickCount();
-                    motion_alert_sent = false;
-                    ESP_LOGI(TAG, "Motion detected; waiting for confirmation");
+                    motion_actions_triggered = false;
+                    ESP_LOGI(TAG, "Motion detected; waiting %d ms for confirmation",
+                             PIR_MOTION_CONFIRMATION_MS);
                 }
                 else
                 {
-                    motion_alert_sent = false;
+                    motion_actions_triggered = false;
+                    event.motion_detected = false;
+                    xQueueOverwrite(led_queue, &event);
+                    xQueueOverwrite(buzzer_queue, &event);
+                    update_display_alarm(false);
                     ESP_LOGI(
                         TAG,
                         "Motion cleared"
@@ -936,12 +936,18 @@ static void sensor_monitor_task(void *pvParameters)
                 previous_motion = current_motion;
             }
 
-            if (previous_motion && !motion_alert_sent &&
+            if (previous_motion && !motion_actions_triggered &&
                 (xTaskGetTickCount() - motion_start_tick) >=
-                    pdMS_TO_TICKS(PIR_ALERT_CONFIRMATION_MS))
+                    pdMS_TO_TICKS(PIR_MOTION_CONFIRMATION_MS))
             {
+                event.motion_detected = true;
+                xQueueOverwrite(led_queue, &event);
+                xQueueOverwrite(buzzer_queue, &event);
+                update_display_alarm(true);
+                motion_actions_triggered = true;
+
                 ESP_LOGW(TAG, "Motion confirmed for at least %d ms",
-                         PIR_ALERT_CONFIRMATION_MS);
+                         PIR_MOTION_CONFIRMATION_MS);
 
                 esp_err_t alert_err =
                     esp_rmaker_raise_alert("Motion detected");
@@ -950,7 +956,6 @@ static void sensor_monitor_task(void *pvParameters)
                     ESP_LOGW(TAG, "Could not send RainMaker motion alert: %s",
                              esp_err_to_name(alert_err));
                 }
-                motion_alert_sent = true;
             }
         }
     }
